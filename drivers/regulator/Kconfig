@@ -1052,6 +1052,18 @@ config REGULATOR_ONEPLUS_GLINK_HBOOST
 	  To compile this driver as a module, choose M here: the module will
 	  be called oneplus-glink-hboost.
 
+config REGULATOR_ONEPLUS_INSTANTNOODLEP
+	tristate "OnePlus 8 Pro external USB VBUS power sequence"
+	depends on OF && GPIOLIB
+	help
+	  The OnePlus 8 Pro supplies USB VBUS from an external 5 V boost
+	  converter and output gate instead of the PMIC OTG boost, through
+	  a power-path switch it shares with wireless charging. This driver
+	  sequences the three as one regulator, for USB host mode.
+
+	  To compile this driver as a module, choose M here: the module will
+	  be called oneplus-instantnoodlep-vbus.
+
 config REGULATOR_PALMAS
 	tristate "TI Palmas PMIC Regulators"
 	depends on MFD_PALMAS
