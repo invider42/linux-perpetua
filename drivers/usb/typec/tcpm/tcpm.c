@@ -653,6 +653,7 @@ struct tcpm_port {
 	enum tcpm_ams ams;
 	enum tcpm_ams next_ams;
 	bool in_ams;
+	bool power_role_swap_active;
 
 	/* Auto vbus discharge status */
 	bool auto_vbus_discharge_enabled;
@@ -1113,9 +1114,28 @@ static enum typec_cc_status tcpm_rp_cc(struct tcpm_port *port)
 	return TYPEC_CC_RP_DEF;
 }
 
+static int tcpm_set_power_role_swap(struct tcpm_port *port, bool active)
+{
+	int ret;
+
+	if (!port->tcpc->set_power_role_swap || port->power_role_swap_active == active)
+		return 0;
+
+	ret = port->tcpc->set_power_role_swap(port->tcpc, active, port->polarity);
+	if (ret) {
+		tcpm_log_force(port, "Power-role swap control %d failed: %d", active, ret);
+		return ret;
+	}
+	port->power_role_swap_active = active;
+	return 0;
+}
+
 static void tcpm_ams_finish(struct tcpm_port *port)
 {
 	tcpm_log(port, "AMS %s finished", tcpm_ams_str[port->ams]);
+
+	/* A soft reset can replace the swap AMS; never leave the swap state held. */
+	tcpm_set_power_role_swap(port, false);
 
 	if (port->pd_capable && port->pwr_role == TYPEC_SOURCE) {
 		if (port->negotiated_rev >= PD_REV30)
@@ -5151,6 +5171,7 @@ static void tcpm_partner_source_caps_reset(struct tcpm_port *port)
 
 static void tcpm_reset_port(struct tcpm_port *port)
 {
+	tcpm_set_power_role_swap(port, false);
 	tcpm_enable_auto_vbus_discharge(port, false);
 	port->in_ams = false;
 	port->ams = NONE_AMS;
@@ -6077,6 +6098,7 @@ static void run_state_machine(struct tcpm_port *port)
 		tcpm_ams_start(port, HARD_RESET);
 		break;
 	case HARD_RESET_START:
+		tcpm_set_power_role_swap(port, false);
 		port->sink_cap_done = false;
 		if (port->tcpc->enable_frs)
 			port->tcpc->enable_frs(port->tcpc, false);
@@ -6302,6 +6324,10 @@ static void run_state_machine(struct tcpm_port *port)
 		tcpm_set_state(port, ready_state(port), 0);
 		break;
 	case PR_SWAP_START:
+		if (tcpm_set_power_role_swap(port, true)) {
+			tcpm_set_state(port, ERROR_RECOVERY, 0);
+			break;
+		}
 		tcpm_apply_rc(port);
 		if (port->pwr_role == TYPEC_SOURCE)
 			tcpm_set_state(port, PR_SWAP_SRC_SNK_TRANSITION_OFF,
@@ -7047,6 +7073,7 @@ static void _tcpm_pd_vbus_vsafe0v(struct tcpm_port *port)
 static void _tcpm_pd_hard_reset(struct tcpm_port *port)
 {
 	tcpm_log_force(port, "Received hard reset");
+	tcpm_set_power_role_swap(port, false);
 	if (port->bist_request == BDO_MODE_TESTDATA && port->tcpc->set_bist_data)
 		port->tcpc->set_bist_data(port->tcpc, false);
 
