@@ -1,0 +1,64 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/regulator/oneplus,instantnoodlep-vbus.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: OnePlus 8 Pro external USB VBUS supply
+
+maintainers:
+  - Roman Kuraev <naoru.desu@gmail.com>
+
+description:
+  The OnePlus 8 Pro supplies USB VBUS through an external 5 V boost and
+  output gate, sharing a power-path switch with wireless charging. The
+  controls must be sequenced to select the USB path and start the boost
+  before connecting it to the USB port.
+
+allOf:
+  - $ref: regulator.yaml#
+
+properties:
+  compatible:
+    const: oneplus,instantnoodlep-vbus
+
+  regulator-min-microvolt:
+    const: 5000000
+
+  regulator-max-microvolt:
+    const: 5000000
+
+  wireless-mode-gpios:
+    maxItems: 1
+    description: Selects the shared power path for USB VBUS output.
+
+  boost-enable-gpios:
+    maxItems: 1
+    description: Enables the external 5 V boost converter.
+
+  output-enable-gpios:
+    maxItems: 1
+    description: Connects the boost output to the USB port.
+
+required:
+  - compatible
+  - regulator-name
+  - wireless-mode-gpios
+  - boost-enable-gpios
+  - output-enable-gpios
+
+unevaluatedProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/gpio/gpio.h>
+
+    regulator-vbus {
+        compatible = "oneplus,instantnoodlep-vbus";
+        regulator-name = "usb_vbus_external";
+        regulator-min-microvolt = <5000000>;
+        regulator-max-microvolt = <5000000>;
+        wireless-mode-gpios = <&pm8150l_gpios 8 GPIO_ACTIVE_HIGH>;
+        boost-enable-gpios = <&tlmm 172 GPIO_ACTIVE_HIGH>;
+        output-enable-gpios = <&pm8150l_gpios 4 GPIO_ACTIVE_HIGH>;
+    };
