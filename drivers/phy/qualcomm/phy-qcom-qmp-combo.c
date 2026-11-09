@@ -83,6 +83,7 @@ enum qmpphy_mode {
 	QMPPHY_MODE_USB3DP = 0,
 	QMPPHY_MODE_DP_ONLY,
 	QMPPHY_MODE_USB3_ONLY,
+	QMPPHY_MODE_SAFE,
 };
 
 /* set of registers with offsets different per-PHY */
@@ -4086,6 +4087,11 @@ static int qmp_combo_com_init(struct qmp_combo *qmp, bool force)
 	writel(val, com + QPHY_V3_DP_COM_TYPEC_CTRL);
 
 	switch (qmp->qmpphy_mode) {
+	case QMPPHY_MODE_SAFE:
+		/* Keep both high-speed PCS blocks in reset during negotiation. */
+		writel(0, com + QPHY_V3_DP_COM_PHY_MODE_CTRL);
+		break;
+
 	case QMPPHY_MODE_USB3DP:
 		writel(USB3_MODE | DP_MODE, com + QPHY_V3_DP_COM_PHY_MODE_CTRL);
 
@@ -4243,6 +4249,11 @@ static int qmp_combo_usb_power_on(struct phy *phy)
 	unsigned int val;
 	int ret;
 
+	/* Four-lane DP holds USB3 in reset; common clocks still serve USB2. */
+	if (qmp->qmpphy_mode == QMPPHY_MODE_DP_ONLY ||
+	    qmp->qmpphy_mode == QMPPHY_MODE_SAFE)
+		return 0;
+
 	/*
 	 * Ensure USB PCS is powered up (active-low power-down cleared).
 	 * qmp_combo_usb_power_off() clears SW_PWRDN, while qmp_combo_com_init()
@@ -4291,6 +4302,10 @@ static int qmp_combo_usb_power_off(struct phy *phy)
 {
 	struct qmp_combo *qmp = phy_get_drvdata(phy);
 	const struct qmp_phy_cfg *cfg = qmp->cfg;
+
+	if (qmp->qmpphy_mode == QMPPHY_MODE_DP_ONLY ||
+	    qmp->qmpphy_mode == QMPPHY_MODE_SAFE)
+		return 0;
 
 	/* PHY reset */
 	qphy_setbits(qmp->pcs, cfg->regs[QPHY_SW_RESET], SW_RESET);
@@ -4867,7 +4882,11 @@ static int qmp_combo_set_mux(struct qmp_combo *qmp, struct typec_mux_state *stat
 	else
 		svid = 0;
 
-	if (svid == USB_TYPEC_DP_SID) {
+	if (state->mode == TYPEC_STATE_SAFE) {
+		new_mode = QMPPHY_MODE_SAFE;
+	} else if (state->mode == TYPEC_STATE_USB) {
+		new_mode = QMPPHY_MODE_USB3_ONLY;
+	} else if (svid == USB_TYPEC_DP_SID) {
 		switch (state->mode) {
 		/* DP Only */
 		case TYPEC_DP_STATE_C:
@@ -4905,7 +4924,6 @@ static int qmp_combo_set_mux(struct qmp_combo *qmp, struct typec_mux_state *stat
 	dev_dbg(qmp->dev, "typec_mux_set: switching from qmpphy mode %d to %d\n",
 		qmp->qmpphy_mode, new_mode);
 
-	qmp->qmpphy_mode = new_mode;
 	if (qmp->dp_phy)
 		phy_set_bus_width(qmp->dp_phy,
 				  new_mode == QMPPHY_MODE_USB3DP ? 2 : 4);
@@ -4919,21 +4937,25 @@ static int qmp_combo_set_mux(struct qmp_combo *qmp, struct typec_mux_state *stat
 
 		qmp_combo_com_exit(qmp, true);
 
-		/* Now everything's powered down, power up the right PHYs */
+		/* Now everything's powered down, power up the right PHYs. */
+		qmp->qmpphy_mode = new_mode;
 		qmp_combo_com_init(qmp, true);
 
 		/*
 		 * usb_init_count follows the USB controller's phy_init() and
-		 * phy_exit() only, so that it is right again after a
-		 * DisplayPort-only session, however long that lasted.
+		 * phy_exit() only: mode changes do not acquire or release PHY
+		 * consumer references. USB3 power-on is skipped in DP-only and
+		 * SAFE modes.
 		 */
-		if (qmp->usb_init_count && new_mode != QMPPHY_MODE_DP_ONLY)
+		if (qmp->usb_init_count)
 			qmp_combo_usb_power_on(qmp->usb_phy);
 
 		if (new_mode == QMPPHY_MODE_DP_ONLY || new_mode == QMPPHY_MODE_USB3DP) {
 			if (qmp->dp_init_count)
 				cfg->dp_aux_init(qmp);
 		}
+	} else {
+		qmp->qmpphy_mode = new_mode;
 	}
 
 	return 0;
