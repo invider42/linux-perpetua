@@ -174,6 +174,9 @@ struct pmic_typec_port {
 
 	struct regulator		*vdd_vbus;
 	bool				vbus_enabled;
+	bool				external_vbus;
+	bool				power_role_swap;
+	bool				vbus_off_pending;
 	struct mutex			vbus_lock;		/* VBUS state serialization */
 
 	int				cc;
@@ -290,34 +293,40 @@ static int qcom_pmic_typec_port_vbus_detect(struct pmic_typec_port *pmic_typec_p
 	return !!(misc & TYPEC_VBUS_DETECT);
 }
 
-static int qcom_pmic_typec_port_vbus_toggle(struct pmic_typec_port *pmic_typec_port, bool on)
+static void qcom_pmic_typec_port_wait_vbus(struct pmic_typec_port *port, bool on)
 {
+	u32 val = on ? TYPEC_SM_VBUS_VSAFE5V : TYPEC_SM_VBUS_VSAFE0V;
 	u32 sm_stat;
-	u32 val;
 	int ret;
 
-	if (on) {
-		ret = regulator_enable(pmic_typec_port->vdd_vbus);
-		if (ret)
-			return ret;
+	ret = regmap_read_poll_timeout(port->regmap, port->base + TYPEC_SM_STATUS_REG,
+				       sm_stat, sm_stat & val, 100, 250000);
+	if (ret)
+		dev_warn(port->dev, "vbus vsafe%dv fail\n", on ? 5 : 0);
+}
 
-		val = TYPEC_SM_VBUS_VSAFE5V;
-	} else {
-		ret = regulator_disable(pmic_typec_port->vdd_vbus);
-		if (ret)
-			return ret;
+static int qcom_pmic_typec_port_vbus_toggle(struct pmic_typec_port *port, bool on)
+{
+	int ret;
 
-		val = TYPEC_SM_VBUS_VSAFE0V;
+	ret = on ? regulator_enable(port->vdd_vbus) : regulator_disable(port->vdd_vbus);
+	if (ret)
+		return ret;
+
+	port->vbus_off_pending = false;
+	/*
+	 * With an external VBUS switch, the PMIC can retain its source-state
+	 * VSAFE indication until Rp is removed. During PR_SWAP, check VSAFE0V
+	 * after applying Rd (or opening CC during recovery), before PS_RDY.
+	 */
+	if (!on && port->external_vbus && port->power_role_swap &&
+	    (port->cc == TYPEC_CC_RP_DEF || port->cc == TYPEC_CC_RP_1_5 ||
+	     port->cc == TYPEC_CC_RP_3_0)) {
+		port->vbus_off_pending = true;
+		return 0;
 	}
 
-	/* Poll waiting for transition to required vSafe5V or vSafe0V */
-	ret = regmap_read_poll_timeout(pmic_typec_port->regmap,
-				       pmic_typec_port->base + TYPEC_SM_STATUS_REG,
-				       sm_stat, sm_stat & val,
-				       100, 250000);
-	if (ret)
-		dev_warn(pmic_typec_port->dev, "vbus vsafe%dv fail\n", on ? 5 : 0);
-
+	qcom_pmic_typec_port_wait_vbus(port, on);
 	return 0;
 }
 
@@ -514,12 +523,30 @@ static int qcom_pmic_typec_port_set_cc(struct tcpc_dev *tcpc,
 	if (ret)
 		goto done;
 
+	/* Let hardware detect the orientation of the next attachment. */
+	if (cc == TYPEC_CC_OPEN) {
+		ret = regmap_update_bits(pmic_typec_port->regmap,
+					 pmic_typec_port->base + TYPEC_CCOUT_CONTROL_REG,
+					 TYPEC_CCOUT_SRC, 0);
+		if (ret)
+			goto done;
+	}
+
 	pmic_typec_port->cc = cc;
 	qcom_pmic_set_cc_debounce(pmic_typec_port);
 	ret = 0;
 
 done:
 	spin_unlock_irqrestore(&pmic_typec_port->lock, flags);
+
+	if (!ret && (cc == TYPEC_CC_RD || cc == TYPEC_CC_OPEN)) {
+		mutex_lock(&pmic_typec_port->vbus_lock);
+		if (pmic_typec_port->vbus_off_pending && !pmic_typec_port->vbus_enabled) {
+			qcom_pmic_typec_port_wait_vbus(pmic_typec_port, false);
+			pmic_typec_port->vbus_off_pending = false;
+		}
+		mutex_unlock(&pmic_typec_port->vbus_lock);
+	}
 
 	dev_dbg(dev, "set_cc: currsrc=%x %s mode %s debounce %d attached %d cc=%s\n",
 		currsrc, rp_sel_to_name(currsrc),
@@ -534,8 +561,40 @@ done:
 static int qcom_pmic_typec_port_set_polarity(struct tcpc_dev *tcpc,
 					     enum typec_cc_polarity pol)
 {
-	/* Polarity is set separately by phy-qcom-qmp.c */
+	/* The USB/DP PHY controls orientation outside a PD power-role swap. */
 	return 0;
+}
+
+static int qcom_pmic_typec_port_set_power_role_swap(struct tcpc_dev *tcpc,
+						 bool active,
+						 enum typec_cc_polarity pol)
+{
+	struct pmic_typec *tcpm = tcpc_to_tcpm(tcpc);
+	struct pmic_typec_port *port = tcpm->pmic_typec_port;
+	unsigned int mask = TYPEC_CCOUT_SRC;
+	unsigned int value = 0;
+	unsigned long flags;
+	int ret;
+
+	/* Preserve the PD channel only while the CC terminations change. */
+	if (active) {
+		mask |= TYPEC_CCOUT_BUFFER_EN | TYPEC_CCOUT_VALUE;
+		value = TYPEC_CCOUT_BUFFER_EN | TYPEC_CCOUT_SRC;
+		if (pol == TYPEC_POLARITY_CC2)
+			value |= TYPEC_CCOUT_VALUE;
+	}
+
+	spin_lock_irqsave(&port->lock, flags);
+	ret = regmap_update_bits(port->regmap, port->base + TYPEC_CCOUT_CONTROL_REG,
+				 mask, value);
+	spin_unlock_irqrestore(&port->lock, flags);
+	if (!ret) {
+		mutex_lock(&port->vbus_lock);
+		port->power_role_swap = active;
+		mutex_unlock(&port->vbus_lock);
+	}
+
+	return ret;
 }
 
 static int qcom_pmic_typec_port_set_vconn(struct tcpc_dev *tcpc, bool on)
@@ -612,6 +671,12 @@ static int qcom_pmic_typec_port_start_toggling(struct tcpc_dev *tcpc,
 		misc, !!(misc & CC_ATTACHED), port_type, pmic_typec_port->cc, cc);
 
 	qcom_pmic_set_cc_debounce(pmic_typec_port);
+
+	ret = regmap_update_bits(pmic_typec_port->regmap,
+				 pmic_typec_port->base + TYPEC_CCOUT_CONTROL_REG,
+				 TYPEC_CCOUT_SRC, 0);
+	if (ret)
+		goto done;
 
 	/* force it to toggle at least once */
 	ret = regmap_write(pmic_typec_port->regmap,
@@ -741,6 +806,7 @@ int qcom_pmic_typec_port_probe(struct platform_device *pdev,
 	pmic_typec_port->vdd_vbus = devm_of_regulator_get_optional(dev,
 								   to_of_node(connector),
 								   "vbus");
+	pmic_typec_port->external_vbus = !IS_ERR(pmic_typec_port->vdd_vbus);
 	if (pmic_typec_port->vdd_vbus == ERR_PTR(-ENODEV))
 		pmic_typec_port->vdd_vbus = devm_regulator_get(dev, "vdd-vbus");
 	if (IS_ERR(pmic_typec_port->vdd_vbus))
@@ -783,6 +849,7 @@ int qcom_pmic_typec_port_probe(struct platform_device *pdev,
 	tcpm->tcpc.set_cc = qcom_pmic_typec_port_set_cc;
 	tcpm->tcpc.get_cc = qcom_pmic_typec_port_get_cc;
 	tcpm->tcpc.set_polarity = qcom_pmic_typec_port_set_polarity;
+	tcpm->tcpc.set_power_role_swap = qcom_pmic_typec_port_set_power_role_swap;
 	tcpm->tcpc.set_vconn = qcom_pmic_typec_port_set_vconn;
 	tcpm->tcpc.start_toggling = qcom_pmic_typec_port_start_toggling;
 
