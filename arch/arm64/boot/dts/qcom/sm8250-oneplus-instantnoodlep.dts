@@ -54,6 +54,8 @@
 		#address-cells = <2>;
 		#size-cells = <2>;
 		ranges;
+
+		bootargs = "rdinit=/init console=tty0 panic=0 loglevel=7 log_buf_len=2M clk_ignore_unused pd_ignore_unused";
 		stdout-path = "framebuffer0";
 
 		framebuffer0: framebuffer@9c000000 {
@@ -73,6 +75,13 @@
 				 <&dispcc DISP_CC_MDSS_PCLK0_CLK>,
 				 <&dispcc DISP_CC_MDSS_ESC0_CLK>;
 			power-domains = <&dispcc MDSS_GDSC>;
+		};
+
+		fdt-handoff {
+			stock-compatible = "qcom,kona-mtp";
+			stock-model = "Qualcomm Technologies, Inc. kona MTP 19811";
+			stock-bootargs = "androidboot.prjname=19811";
+			keep-initrd;
 		};
 	};
 
