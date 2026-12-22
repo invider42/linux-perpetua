@@ -158,6 +158,7 @@ patternProperties:
     type: object
     oneOf:
       - $ref: /schemas/power/supply/qcom,pm7250b-charger.yaml#
+      - $ref: /schemas/power/supply/qcom,pm8150b-charger.yaml#
       - $ref: /schemas/power/supply/qcom,pm8916-lbc.yaml#
       - $ref: /schemas/power/supply/qcom,pm8941-charger.yaml#
       - $ref: /schemas/power/supply/qcom,pm8941-coincell.yaml#
