@@ -62,6 +62,13 @@ patternProperties:
         $ref: /schemas/types.yaml#/definitions/uint32
       is-need-close-pd:
         $ref: /schemas/types.yaml#/definitions/uint32
+      decoupled-driver:
+        $ref: /schemas/types.yaml#/definitions/uint32
+        enum: [0, 1]
+        description:
+          Colour temperature sensors only. 1, the default, selects the
+          decoupled oplus_cct driver of the sensor firmware, 0 the driver
+          built into the firmware.
       publish-sensors:
         $ref: /schemas/types.yaml#/definitions/uint32
       is-ch-dri:
