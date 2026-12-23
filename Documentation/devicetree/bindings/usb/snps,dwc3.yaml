@@ -16,6 +16,7 @@ description:
 
 allOf:
   - $ref: snps,dwc3-common.yaml#
+  - $ref: /schemas/usb/usb-switch.yaml#
 
 properties:
   compatible:

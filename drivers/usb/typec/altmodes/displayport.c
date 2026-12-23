@@ -60,6 +60,7 @@ enum dp_state {
 
 struct dp_altmode {
 	struct typec_displayport_data data;
+	u32 applied_conf;
 	struct typec_displayport_data data_prime;
 
 	enum dp_state state;
@@ -75,13 +76,14 @@ struct dp_altmode {
 
 	struct mutex lock; /* device lock */
 	struct work_struct work;
+	struct work_struct hpd_work;
 	struct typec_altmode *alt;
 	const struct typec_altmode *port;
 	struct fwnode_handle *connector_fwnode;
 	struct typec_altmode *plug_prime;
 };
 
-static int dp_altmode_notify(struct dp_altmode *dp)
+static int dp_altmode_notify_config(struct dp_altmode *dp)
 {
 	unsigned long conf;
 	u8 state;
@@ -94,6 +96,50 @@ static int dp_altmode_notify(struct dp_altmode *dp)
 	}
 
 	return typec_altmode_notify(dp->alt, conf, &dp->data);
+}
+
+/* A later mux may reject SAFE after an earlier mux has already changed. */
+static void dp_altmode_restore(struct dp_altmode *dp)
+{
+	int ret;
+
+	dp->data.conf = dp->applied_conf;
+	dp->data_prime.conf = dp->applied_conf;
+	ret = dp_altmode_notify_config(dp);
+
+	if (ret)
+		dev_err(&dp->alt->dev, "unable to restore connector configuration (%d)\n",
+			ret);
+}
+
+static int dp_altmode_notify(struct dp_altmode *dp)
+{
+	int ret = dp_altmode_notify_config(dp);
+
+	if (!ret)
+		dp->applied_conf = dp->data.conf;
+
+	return ret;
+}
+
+static int dp_altmode_exit(struct dp_altmode *dp)
+{
+	int ret;
+
+	/* The core's Exit SAFE notification has no existing configuration data. */
+	if (dp->applied_conf) {
+		ret = typec_altmode_notify(dp->alt, TYPEC_STATE_SAFE, &dp->data);
+		if (ret)
+			goto restore;
+	}
+
+	ret = typec_altmode_exit(dp->alt);
+
+restore:
+	if (ret)
+		dp_altmode_restore(dp);
+
+	return ret;
 }
 
 static int dp_altmode_configure(struct dp_altmode *dp, u8 con)
@@ -159,6 +205,24 @@ static int dp_altmode_configure(struct dp_altmode *dp, u8 con)
 	return 0;
 }
 
+/*
+ * The connector may read DPCD and EDID over AUX in its hotplug handler.
+ * Report HPD from a work item so that this does not hold up the port
+ * driver, which calls us from its PD message handling.
+ */
+static void dp_altmode_hpd_work(struct work_struct *work)
+{
+	struct dp_altmode *dp = container_of(work, struct dp_altmode, hpd_work);
+	enum drm_connector_status status;
+
+	mutex_lock(&dp->lock);
+	status = dp->hpd ? connector_status_connected :
+			   connector_status_disconnected;
+	mutex_unlock(&dp->lock);
+
+	drm_connector_oob_hotplug_event(dp->connector_fwnode, status);
+}
+
 static int dp_altmode_status_update(struct dp_altmode *dp)
 {
 	bool configured = !!DP_CONF_GET_PIN_ASSIGN(dp->data.conf);
@@ -186,11 +250,21 @@ static int dp_altmode_status_update(struct dp_altmode *dp)
 			if (dp->hpd && dp->pending_hpd && irq_hpd)
 				dp->pending_irq_hpd = true;
 		}
+	} else if (dp->data.conf != dp->applied_conf) {
+		/*
+		 * The pins are not switched to DisplayPort until the partner
+		 * acknowledges our Configure. Report HPD after that.
+		 */
+		if (dp->hpd != hpd) {
+			dp->hpd = hpd;
+			dp->pending_hpd = true;
+		}
+		if (dp->hpd && dp->pending_hpd && irq_hpd)
+			dp->pending_irq_hpd = true;
 	} else {
-		drm_connector_oob_hotplug_event(dp->connector_fwnode,
-						hpd ? connector_status_connected :
-						      connector_status_disconnected);
 		dp->hpd = hpd;
+		dp->pending_hpd = false;
+		schedule_work(&dp->hpd_work);
 		sysfs_notify(&dp->alt->dev.kobj, "displayport", "hpd");
 		if (hpd && irq_hpd) {
 			dp->irq_hpd_count++;
@@ -203,16 +277,21 @@ static int dp_altmode_status_update(struct dp_altmode *dp)
 
 static int dp_altmode_configured(struct dp_altmode *dp)
 {
+	int ret;
+
 	sysfs_notify(&dp->alt->dev.kobj, "displayport", "configuration");
 	sysfs_notify(&dp->alt->dev.kobj, "displayport", "pin_assignment");
+
+	/* Switch the pins before the connector looks at the sink. */
+	ret = dp_altmode_notify(dp);
+
 	/*
 	 * If the DFP_D/UFP_D sends a change in HPD when first notifying the
 	 * DisplayPort driver that it is connected, then we wait until
 	 * configuration is complete to signal HPD.
 	 */
 	if (dp->pending_hpd) {
-		drm_connector_oob_hotplug_event(dp->connector_fwnode,
-						connector_status_connected);
+		schedule_work(&dp->hpd_work);
 		sysfs_notify(&dp->alt->dev.kobj, "displayport", "hpd");
 		dp->pending_hpd = false;
 		if (dp->pending_irq_hpd) {
@@ -222,7 +301,7 @@ static int dp_altmode_configured(struct dp_altmode *dp)
 		}
 	}
 
-	return dp_altmode_notify(dp);
+	return ret;
 }
 
 static int dp_altmode_configure_vdm(struct dp_altmode *dp, u32 conf)
@@ -235,16 +314,18 @@ static int dp_altmode_configure_vdm(struct dp_altmode *dp, u32 conf)
 		return svdm_version;
 
 	header = DP_HEADER(dp, svdm_version, DP_CMD_CONFIGURE);
-	ret = typec_altmode_notify(dp->alt, TYPEC_STATE_SAFE, &dp->data);
+	ret = typec_altmode_notify(dp->alt, TYPEC_STATE_SAFE,
+				   dp->applied_conf ? &dp->data : NULL);
 	if (ret) {
 		dev_err(&dp->alt->dev,
 			"unable to put to connector to safe mode\n");
+		dp_altmode_restore(dp);
 		return ret;
 	}
 
 	ret = typec_altmode_vdm(dp->alt, header, &conf, 2);
 	if (ret)
-		dp_altmode_notify(dp);
+		dp_altmode_restore(dp);
 
 	return ret;
 }
@@ -253,13 +334,25 @@ static int dp_altmode_configure_vdm_cable(struct dp_altmode *dp, u32 conf)
 {
 	int svdm_version = typec_altmode_get_cable_svdm_version(dp->plug_prime);
 	u32 header;
+	int ret;
 
 	if (svdm_version < 0)
 		return svdm_version;
 
-	header = DP_HEADER(dp, svdm_version, DP_CMD_CONFIGURE);
+	/* Check all muxes before changing an active cable's lane assignment. */
+	ret = typec_altmode_notify(dp->alt, TYPEC_STATE_SAFE,
+				   dp->applied_conf ? &dp->data : NULL);
+	if (ret) {
+		dp_altmode_restore(dp);
+		return ret;
+	}
 
-	return typec_cable_altmode_vdm(dp->plug_prime, TYPEC_PLUG_SOP_P, header, &conf, 2);
+	header = DP_HEADER(dp, svdm_version, DP_CMD_CONFIGURE);
+	ret = typec_cable_altmode_vdm(dp->plug_prime, TYPEC_PLUG_SOP_P, header, &conf, 2);
+	if (ret)
+		dp_altmode_restore(dp);
+
+	return ret;
 }
 
 static void dp_altmode_work(struct work_struct *work)
@@ -267,7 +360,7 @@ static void dp_altmode_work(struct work_struct *work)
 	struct dp_altmode *dp = container_of(work, struct dp_altmode, work);
 	int svdm_version;
 	u32 header;
-	u32 vdo;
+	u32 vdo, conf;
 	int ret;
 
 	mutex_lock(&dp->lock);
@@ -310,17 +403,21 @@ static void dp_altmode_work(struct work_struct *work)
 				"unable to send Configure command (%d)\n", ret);
 		break;
 	case DP_STATE_CONFIGURE_PRIME:
+		conf = dp->data.conf;
 		ret = dp_altmode_configure_vdm_cable(dp, dp->data_prime.conf);
+		if (ret == -EBUSY)
+			break;
 		if (ret) {
 			dev_err(&dp->plug_prime->dev,
 				"unable to send Configure command (%d)\n",
 				ret);
+			dp->data.conf = conf;
 			dp->state = DP_STATE_CONFIGURE;
 			goto disable_prime;
 		}
 		break;
 	case DP_STATE_EXIT:
-		if (typec_altmode_exit(dp->alt))
+		if (dp_altmode_exit(dp))
 			dev_err(&dp->alt->dev, "Exit Mode Failed!\n");
 		break;
 	case DP_STATE_EXIT_PRIME:
@@ -360,7 +457,9 @@ static void dp_altmode_attention(struct typec_altmode *alt, const u32 vdo)
 	if (dp_altmode_status_update(dp))
 		dev_warn(&alt->dev, "%s: status update failed\n", __func__);
 
-	if (dp_altmode_notify(dp))
+	/* Keep the committed mux configuration until the SAFE check succeeds. */
+	if (dp->state != DP_STATE_CONFIGURE && dp->state != DP_STATE_CONFIGURE_PRIME &&
+	    dp_altmode_notify(dp))
 		dev_err(&alt->dev, "%s: notification failed\n", __func__);
 
 	if (old_state == DP_STATE_IDLE && dp->state != DP_STATE_IDLE)
@@ -395,10 +494,10 @@ static int dp_altmode_vdm(struct typec_altmode *alt,
 			typec_altmode_update_active(alt, false);
 			dp->data.status = 0;
 			dp->data.conf = 0;
+			dp->applied_conf = 0;
 			if (dp->hpd) {
-				drm_connector_oob_hotplug_event(dp->connector_fwnode,
-								connector_status_disconnected);
 				dp->hpd = false;
+				schedule_work(&dp->hpd_work);
 				sysfs_notify(&dp->alt->dev.kobj, "displayport", "hpd");
 			}
 			if (dp->plug_prime)
@@ -518,7 +617,11 @@ static int dp_altmode_activate(struct typec_altmode *alt, int activate)
 		}
 		return typec_altmode_enter(alt, NULL);
 	} else {
-		return typec_altmode_exit(alt);
+		/* Exit reads and may restore state that the worker also updates. */
+		mutex_lock(&dp->lock);
+		ret = dp_altmode_exit(dp);
+		mutex_unlock(&dp->lock);
+		return ret;
 	}
 }
 
@@ -798,6 +901,7 @@ int dp_altmode_probe(struct typec_altmode *alt)
 	}
 
 	INIT_WORK(&dp->work, dp_altmode_work);
+	INIT_WORK(&dp->hpd_work, dp_altmode_hpd_work);
 	mutex_init(&dp->lock);
 	dp->port = port;
 	dp->alt = alt;
@@ -841,6 +945,7 @@ void dp_altmode_remove(struct typec_altmode *alt)
 	struct dp_altmode *dp = typec_altmode_get_drvdata(alt);
 
 	cancel_work_sync(&dp->work);
+	cancel_work_sync(&dp->hpd_work);
 	typec_altmode_put_plug(dp->plug_prime);
 
 	if (dp->connector_fwnode) {

@@ -17,13 +17,18 @@
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/phy/phy.h>
+#include <linux/phy/phy-qcom-qmp.h>
 #include <linux/usb/of.h>
 #include <linux/reset.h>
 #include <linux/iopoll.h>
 #include <linux/spinlock.h>
 #include <linux/usb/hcd.h>
 #include <linux/usb.h>
+#include <linux/usb/typec_altmode.h>
+#include <linux/usb/typec_dp.h>
+#include <linux/usb/typec_mux.h>
 #include "core.h"
+#include "io.h"
 
 /* USB QSCRATCH Hardware registers */
 #define QSCRATCH_HS_PHY_CTRL			0x10
@@ -92,6 +97,14 @@ struct dwc3_qcom {
 	bool			vbus_override;
 	bool			is_suspended;
 	bool			pm_suspended;
+	/* DP owns all four lanes: the core runs USB2 on the UTMI clock. */
+	bool			dp_active;
+	bool			dp_only;
+	bool			utmi_pipe_clk;
+	struct mutex		pipe_clk_lock;
+	struct typec_mux_dev	*mux;
+	struct phy		*reconfig_phy;
+	u32			saved_pipe_susphy;
 	struct icc_path		*icc_path_ddr;
 	struct icc_path		*icc_path_apps;
 };
@@ -488,7 +501,7 @@ static int dwc3_qcom_suspend(struct dwc3_qcom *qcom, bool wakeup)
 	return 0;
 }
 
-static void dwc3_qcom_select_utmi_clk(struct dwc3_qcom *qcom);
+static void dwc3_qcom_select_utmi_clk(struct dwc3_qcom *qcom, bool utmi);
 
 static int dwc3_qcom_resume(struct dwc3_qcom *qcom, bool wakeup)
 {
@@ -520,7 +533,10 @@ static int dwc3_qcom_resume(struct dwc3_qcom *qcom, bool wakeup)
 	 * run any endpoint command.
 	 */
 	if (qcom->select_utmi_clk)
-		dwc3_qcom_select_utmi_clk(qcom);
+		dwc3_qcom_select_utmi_clk(qcom, true);
+	/* Parent resume precedes the core child's PHY initialization. */
+	else if (READ_ONCE(qcom->dp_only) || qcom->utmi_pipe_clk)
+		dwc3_qcom_select_utmi_clk(qcom, READ_ONCE(qcom->dp_only));
 	scoped_guard(spinlock_irqsave, &qcom->vbus_lock) {
 		dwc3_qcom_write_vbus_override(qcom);
 		qcom->is_suspended = false;
@@ -555,21 +571,178 @@ static irqreturn_t qcom_dwc3_resume_irq(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
-static void dwc3_qcom_select_utmi_clk(struct dwc3_qcom *qcom)
+/* Run the PIPE interface from the UTMI clock when no PIPE clock is present. */
+static void dwc3_qcom_select_utmi_clk(struct dwc3_qcom *qcom, bool utmi)
 {
-	/* Configure dwc3 to use UTMI clock as PIPE clock not present */
 	dwc3_qcom_setbits(qcom->qscratch_base, QSCRATCH_GENERAL_CFG,
 			  PIPE_UTMI_CLK_DIS);
 
 	usleep_range(100, 1000);
 
-	dwc3_qcom_setbits(qcom->qscratch_base, QSCRATCH_GENERAL_CFG,
-			  PIPE_UTMI_CLK_SEL | PIPE3_PHYSTATUS_SW);
+	if (utmi)
+		dwc3_qcom_setbits(qcom->qscratch_base, QSCRATCH_GENERAL_CFG,
+				  PIPE_UTMI_CLK_SEL | PIPE3_PHYSTATUS_SW);
+	else
+		dwc3_qcom_clrbits(qcom->qscratch_base, QSCRATCH_GENERAL_CFG,
+				  PIPE_UTMI_CLK_SEL | PIPE3_PHYSTATUS_SW);
 
 	usleep_range(100, 1000);
 
 	dwc3_qcom_clrbits(qcom->qscratch_base, QSCRATCH_GENERAL_CFG,
 			  PIPE_UTMI_CLK_DIS);
+
+	qcom->utmi_pipe_clk = utmi;
+}
+
+/* pipe_clk_lock is held by both the mux and QMP callbacks. */
+static int dwc3_qcom_phy_prepare_locked(struct dwc3_qcom *qcom)
+{
+	struct dwc3 *dwc = platform_get_drvdata(qcom->dwc3);
+	u32 reg;
+	int ret;
+
+	if (qcom->pm_suspended)
+		return -EBUSY;
+	/* The core child can be unbound on its own. */
+	if (!dwc)
+		return -ENODEV;
+
+	/* Match the role worker's lock/PM order and wait out any core reset. */
+	mutex_lock(&dwc->mutex);
+	ret = pm_runtime_resume_and_get(dwc->dev);
+	if (ret < 0) {
+		mutex_unlock(&dwc->mutex);
+		return ret;
+	}
+
+	reg = dwc3_readl(dwc, DWC3_GUSB3PIPECTL(0));
+	qcom->saved_pipe_susphy = reg & DWC3_GUSB3PIPECTL_SUSPHY;
+	dwc3_writel(dwc, DWC3_GUSB3PIPECTL(0), reg & ~DWC3_GUSB3PIPECTL_SUSPHY);
+	return 0;
+}
+
+static void dwc3_qcom_phy_complete_locked(struct dwc3_qcom *qcom)
+{
+	struct dwc3 *dwc = platform_get_drvdata(qcom->dwc3);
+	u32 reg = dwc3_readl(dwc, DWC3_GUSB3PIPECTL(0));
+
+	reg &= ~DWC3_GUSB3PIPECTL_SUSPHY;
+	reg |= qcom->saved_pipe_susphy;
+	dwc3_writel(dwc, DWC3_GUSB3PIPECTL(0), reg);
+	pm_runtime_put_autosuspend(dwc->dev);
+	mutex_unlock(&dwc->mutex);
+}
+
+static int dwc3_qcom_phy_prepare(void *data)
+{
+	struct dwc3_qcom *qcom = data;
+	int ret;
+
+	mutex_lock(&qcom->pipe_clk_lock);
+	ret = dwc3_qcom_phy_prepare_locked(qcom);
+	if (ret)
+		mutex_unlock(&qcom->pipe_clk_lock);
+	return ret;
+}
+
+static void dwc3_qcom_phy_complete(void *data)
+{
+	struct dwc3_qcom *qcom = data;
+
+	dwc3_qcom_phy_complete_locked(qcom);
+	mutex_unlock(&qcom->pipe_clk_lock);
+}
+
+static const struct qcom_qmp_usb_reconfig_ops dwc3_qcom_phy_reconfig_ops = {
+	.prepare = dwc3_qcom_phy_prepare,
+	.complete = dwc3_qcom_phy_complete,
+};
+
+static int dwc3_qcom_mux_set(struct typec_mux_dev *mux,
+			     struct typec_mux_state *state)
+{
+	struct dwc3_qcom *qcom = typec_mux_get_drvdata(mux);
+	bool dp_only, dp_active;
+	int ret;
+
+	guard(mutex)(&qcom->pipe_clk_lock);
+
+	dp_only = qcom->dp_only;
+	dp_active = qcom->dp_active;
+
+	/* SAFE and USB notifications may also carry the DP SVID. */
+	if (state->mode == TYPEC_STATE_SAFE) {
+		dp_active = false;
+		dp_only = true;
+	} else if (state->mode == TYPEC_STATE_USB) {
+		dp_active = false;
+		dp_only = false;
+	} else if (state->alt && state->alt->svid == USB_TYPEC_DP_SID) {
+		if (!dp_active || state->mode == TYPEC_DP_STATE_C ||
+		    state->mode == TYPEC_DP_STATE_E)
+			dp_only = state->mode == TYPEC_DP_STATE_C ||
+				  state->mode == TYPEC_DP_STATE_E;
+		dp_active = true;
+	}
+
+	if (qcom->select_utmi_clk || qcom->pm_suspended ||
+	    dp_only == qcom->utmi_pipe_clk) {
+		qcom->dp_active = dp_active;
+		WRITE_ONCE(qcom->dp_only, dp_only);
+		return 0;
+	}
+
+	/* Resume in the current lane configuration before publishing the new one. */
+	if (qcom->reconfig_phy)
+		ret = dwc3_qcom_phy_prepare_locked(qcom);
+	else
+		ret = pm_runtime_resume_and_get(qcom->dev);
+	if (ret < 0)
+		return ret;
+	qcom->dp_active = dp_active;
+	WRITE_ONCE(qcom->dp_only, dp_only);
+	if (qcom->dp_only != qcom->utmi_pipe_clk)
+		dwc3_qcom_select_utmi_clk(qcom, qcom->dp_only);
+	if (qcom->reconfig_phy)
+		dwc3_qcom_phy_complete_locked(qcom);
+	else
+		pm_runtime_put_autosuspend(qcom->dev);
+
+	return 0;
+}
+
+static int dwc3_qcom_mux_register(struct dwc3_qcom *qcom)
+{
+	struct typec_mux_desc desc = {};
+	struct dwc3 *dwc = platform_get_drvdata(qcom->dwc3);
+	int ret;
+
+	if (!IS_ENABLED(CONFIG_TYPEC) ||
+	    !device_property_present(&qcom->dwc3->dev, "mode-switch"))
+		return 0;
+
+	if (!dwc)
+		return -EPROBE_DEFER;
+	if (dwc->num_usb3_ports == 1) {
+		ret = qcom_qmp_usb_reconfig_register(dwc->usb3_generic_phy[0],
+						    &dwc3_qcom_phy_reconfig_ops, qcom);
+		if (ret && ret != -EOPNOTSUPP)
+			return ret;
+		if (!ret)
+			qcom->reconfig_phy = dwc->usb3_generic_phy[0];
+	}
+
+	desc.drvdata = qcom;
+	/* The connector graph terminates on the DWC3 core child. */
+	desc.fwnode = dev_fwnode(&qcom->dwc3->dev);
+	desc.set = dwc3_qcom_mux_set;
+
+	qcom->mux = typec_mux_register(qcom->dev, &desc);
+	if (IS_ERR(qcom->mux) && qcom->reconfig_phy) {
+		qcom_qmp_usb_reconfig_unregister(qcom->reconfig_phy, qcom);
+		qcom->reconfig_phy = NULL;
+	}
+	return PTR_ERR_OR_ZERO(qcom->mux);
 }
 
 static int dwc3_qcom_request_irq(struct dwc3_qcom *qcom, int irq,
@@ -787,6 +960,7 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
 	platform_set_drvdata(pdev, qcom);
 	qcom->dev = &pdev->dev;
 	spin_lock_init(&qcom->vbus_lock);
+	mutex_init(&qcom->pipe_clk_lock);
 
 	qcom->resets = devm_reset_control_array_get_optional_exclusive(dev);
 	if (IS_ERR(qcom->resets)) {
@@ -834,7 +1008,7 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
 				"qcom,select-utmi-as-pipe-clk");
 	if (ignore_pipe_clk) {
 		qcom->select_utmi_clk = true;
-		dwc3_qcom_select_utmi_clk(qcom);
+		dwc3_qcom_select_utmi_clk(qcom, true);
 	}
 
 	ret = dwc3_qcom_of_register_core(pdev);
@@ -867,6 +1041,13 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
 	pm_runtime_enable(dev);
 	pm_runtime_forbid(dev);
 
+	ret = dwc3_qcom_mux_register(qcom);
+	if (ret) {
+		pm_runtime_disable(dev);
+		pm_runtime_allow(dev);
+		goto interconnect_exit;
+	}
+
 	return 0;
 
 interconnect_exit:
@@ -891,6 +1072,10 @@ static void dwc3_qcom_remove(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	int i;
 
+	if (qcom->mux)
+		typec_mux_unregister(qcom->mux);
+	if (qcom->reconfig_phy)
+		qcom_qmp_usb_reconfig_unregister(qcom->reconfig_phy, qcom);
 	of_platform_depopulate(&pdev->dev);
 	platform_device_put(qcom->dwc3);
 
@@ -913,13 +1098,12 @@ static int __maybe_unused dwc3_qcom_pm_suspend(struct device *dev)
 	bool wakeup = device_may_wakeup(dev);
 	int ret;
 
+	guard(mutex)(&qcom->pipe_clk_lock);
+	qcom->pm_suspended = true;
 	ret = dwc3_qcom_suspend(qcom, wakeup);
 	if (ret)
-		return ret;
-
-	qcom->pm_suspended = true;
-
-	return 0;
+		qcom->pm_suspended = false;
+	return ret;
 }
 
 static int __maybe_unused dwc3_qcom_pm_resume(struct device *dev)
@@ -928,10 +1112,12 @@ static int __maybe_unused dwc3_qcom_pm_resume(struct device *dev)
 	bool wakeup = device_may_wakeup(dev);
 	int ret;
 
+	guard(mutex)(&qcom->pipe_clk_lock);
 	ret = dwc3_qcom_resume(qcom, wakeup);
 	if (ret)
 		return ret;
-
+	if (!qcom->select_utmi_clk && qcom->dp_only != qcom->utmi_pipe_clk)
+		dwc3_qcom_select_utmi_clk(qcom, qcom->dp_only);
 	qcom->pm_suspended = false;
 
 	/*
