@@ -1748,6 +1748,8 @@
 &usb_1_dwc3 {
 	dr_mode = "otg";
 	usb-role-switch;
+	/* Four-lane DP stops the PIPE clock: the glue then runs USB2 on UTMI. */
+	mode-switch;
 };
 
 &usb_1_hsphy {
