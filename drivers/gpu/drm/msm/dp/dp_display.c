@@ -55,6 +55,8 @@ struct msm_dp_display_private {
 
 	struct mutex plugged_lock;
 	bool plugged;
+	/* A modeset is training the main link (under plugged_lock). */
+	bool link_starting;
 
 	struct drm_device *drm_dev;
 
@@ -351,6 +353,18 @@ static void msm_dp_display_host_phy_exit(struct msm_dp_display_private *dp)
 	drm_dbg_dp(dp->drm_dev, "type=%d core_init=%d phy_init=%d\n",
 		dp->msm_dp_display.connector_type, dp->core_initialized,
 		dp->phy_initialized);
+
+	/*
+	 * A probe or unplug that fails while a modeset trains the link must
+	 * not exit the PHY under it: the next phy_init() would find it still
+	 * powered, and the controller would keep using a PHY whose common
+	 * block was shut down. The main link's own teardown powers it off
+	 * and exits it.
+	 */
+	if (dp->link_starting || msm_dp_ctrl_phy_powered(dp->ctrl)) {
+		drm_dbg_dp(dp->drm_dev, "main link holds the PHY, keeping it\n");
+		return;
+	}
 
 	if (dp->phy_initialized) {
 		msm_dp_ctrl_phy_exit(dp->ctrl);
@@ -668,8 +682,10 @@ static int msm_dp_display_prepare_link(struct msm_dp_display_private *dp)
 	 */
 	mutex_lock(&dp->plugged_lock);
 	plugged = dp->plugged;
-	if (plugged)
+	if (plugged) {
 		msm_dp_aux_enable_xfers(dp->aux, true);
+		dp->link_starting = true;
+	}
 	mutex_unlock(&dp->plugged_lock);
 
 	if (!plugged)
@@ -684,10 +700,15 @@ static int msm_dp_display_prepare_link(struct msm_dp_display_private *dp)
 	if (rc) {
 		DRM_ERROR("Failed link training (rc=%d)\n", rc);
 		// TODO: schedule drm_connector_set_link_status_property()
-		return rc;
+		goto out;
 	}
 
-	return msm_dp_ctrl_prepare_stream_on(dp->ctrl, dp->panel, force_link_train);
+	rc = msm_dp_ctrl_prepare_stream_on(dp->ctrl, dp->panel, force_link_train);
+out:
+	mutex_lock(&dp->plugged_lock);
+	dp->link_starting = false;
+	mutex_unlock(&dp->plugged_lock);
+	return rc;
 }
 
 static int msm_dp_display_enable(struct msm_dp_display_private *dp,
