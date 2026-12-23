@@ -539,6 +539,7 @@ struct tcpm_port {
 	struct kthread_work enable_frs;
 	struct hrtimer vdm_discovery_timer;
 	struct kthread_work vdm_discovery_work;
+	struct kthread_work source_caps_work;
 	bool vdm_discovery_armed;
 	bool state_machine_running;
 	/* Set to true when VDM State Machine has following actions. */
@@ -569,6 +570,7 @@ struct tcpm_port {
 	struct usb_power_delivery *partner_pd;
 	struct usb_power_delivery_capabilities *partner_source_caps;
 	struct usb_power_delivery_capabilities *partner_sink_caps;
+	bool source_caps_pending;
 	struct usb_power_delivery *selected_pd;
 
 	/* Partner capabilities/requests */
@@ -3598,7 +3600,13 @@ static void tcpm_pd_data_request(struct tcpm_port *port,
 		tcpm_validate_caps(port, port->source_caps,
 				   port->nr_source_caps);
 
-		tcpm_register_source_caps(port);
+		/*
+		 * Registering the capabilities adds several devices. Under
+		 * load that can take longer than the source waits for a
+		 * Request (tSenderResponse), and the source then sends a
+		 * hard reset. Register them after the reply instead.
+		 */
+		port->source_caps_pending = true;
 
 		/*
 		 * Adjust revision in subsequent message headers, as required,
@@ -3608,6 +3616,7 @@ static void tcpm_pd_data_request(struct tcpm_port *port,
 		if (rev == PD_REV10) {
 			if (port->ams == GET_SOURCE_CAPABILITIES)
 				tcpm_ams_finish(port);
+			kthread_queue_work(port->wq, &port->source_caps_work);
 			break;
 		}
 
@@ -3651,6 +3660,9 @@ static void tcpm_pd_data_request(struct tcpm_port *port,
 			tcpm_pd_handle_state(port, SNK_NEGOTIATE_CAPABILITIES,
 					     POWER_NEGOTIATION, 0);
 		}
+		/* Queued after the state machine, so the Request goes first. */
+		if (port->source_caps_pending)
+			kthread_queue_work(port->wq, &port->source_caps_work);
 		break;
 	case PD_DATA_REQUEST:
 		/*
@@ -5163,6 +5175,7 @@ static void tcpm_set_partner_usb_comm_capable(struct tcpm_port *port, bool capab
 
 static void tcpm_partner_source_caps_reset(struct tcpm_port *port)
 {
+	port->source_caps_pending = false;
 	usb_power_delivery_unregister_capabilities(port->partner_source_caps);
 	port->partner_source_caps = NULL;
 	port->spr_avs_data.port_partner_src_status = SPR_AVS_UNKNOWN;
@@ -7310,6 +7323,19 @@ unlock:
 	mutex_unlock(&port->lock);
 }
 
+static void tcpm_source_caps_work(struct kthread_work *work)
+{
+	struct tcpm_port *port = container_of(work, struct tcpm_port,
+					      source_caps_work);
+
+	mutex_lock(&port->lock);
+	if (port->source_caps_pending) {
+		port->source_caps_pending = false;
+		tcpm_register_source_caps(port);
+	}
+	mutex_unlock(&port->lock);
+}
+
 static void tcpm_vdm_discovery_work(struct kthread_work *work)
 {
 	struct tcpm_port *port = container_of(work, struct tcpm_port, vdm_discovery_work);
@@ -8923,6 +8949,7 @@ struct tcpm_port *tcpm_register_port(struct device *dev, struct tcpc_dev *tcpc)
 	kthread_init_work(&port->event_work, tcpm_pd_event_handler);
 	kthread_init_work(&port->enable_frs, tcpm_enable_frs_work);
 	kthread_init_work(&port->vdm_discovery_work, tcpm_vdm_discovery_work);
+	kthread_init_work(&port->source_caps_work, tcpm_source_caps_work);
 	hrtimer_setup(&port->state_machine_timer, state_machine_timer_handler, CLOCK_MONOTONIC,
 		      HRTIMER_MODE_REL);
 	hrtimer_setup(&port->vdm_state_machine_timer, vdm_state_machine_timer_handler,
