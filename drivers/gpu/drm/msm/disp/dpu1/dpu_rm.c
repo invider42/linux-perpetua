@@ -504,8 +504,17 @@ static int _dpu_rm_pingpong_next_index(struct dpu_global_state *global_state,
 	return -ENAVAIL;
 }
 
-static int _dpu_rm_pingpong_dsc_check(int dsc_idx, int pp_idx)
+static int _dpu_rm_pingpong_dsc_check(struct dpu_rm *rm, int dsc_idx, int pp_idx)
 {
+	struct dpu_hw_pingpong *pp = to_dpu_hw_pingpong(rm->pingpong_blks[pp_idx]);
+
+	/*
+	 * A PINGPONG that enables DSC itself (before DPU 7.0) feeds the DSC
+	 * with its own index, whatever the DSC output mux selects.
+	 */
+	if (pp->ops.enable_dsc)
+		return dsc_idx == pp_idx ? 0 : -ENAVAIL;
+
 	/*
 	 * DSC with even index must be used with the PINGPONG with even index
 	 * DSC with odd index must be used with the PINGPONG with odd index
@@ -538,9 +547,10 @@ static int _dpu_rm_dsc_alloc(struct dpu_rm *rm,
 		if (pp_idx < 0)
 			return -ENAVAIL;
 
-		ret = _dpu_rm_pingpong_dsc_check(dsc_idx, pp_idx);
+		/* Try the next DSC with the same PINGPONG */
+		ret = _dpu_rm_pingpong_dsc_check(rm, dsc_idx, pp_idx);
 		if (ret)
-			return -ENAVAIL;
+			continue;
 
 		global_state->dsc_to_crtc_id[dsc_idx] = crtc_id;
 		num_dsc++;
@@ -581,7 +591,7 @@ static int _dpu_rm_dsc_alloc_pair(struct dpu_rm *rm,
 		if (pp_idx < 0)
 			return -ENAVAIL;
 
-		ret = _dpu_rm_pingpong_dsc_check(dsc_idx, pp_idx);
+		ret = _dpu_rm_pingpong_dsc_check(rm, dsc_idx, pp_idx);
 		if (ret) {
 			pp_idx = 0;
 			continue;
@@ -591,7 +601,7 @@ static int _dpu_rm_dsc_alloc_pair(struct dpu_rm *rm,
 		if (pp_idx < 0)
 			return -ENAVAIL;
 
-		ret = _dpu_rm_pingpong_dsc_check(dsc_idx + 1, pp_idx);
+		ret = _dpu_rm_pingpong_dsc_check(rm, dsc_idx + 1, pp_idx);
 		if (ret) {
 			pp_idx = 0;
 			continue;
