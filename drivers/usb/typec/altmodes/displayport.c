@@ -76,6 +76,7 @@ struct dp_altmode {
 
 	struct mutex lock; /* device lock */
 	struct work_struct work;
+	struct work_struct hpd_work;
 	struct typec_altmode *alt;
 	const struct typec_altmode *port;
 	struct fwnode_handle *connector_fwnode;
@@ -204,6 +205,24 @@ static int dp_altmode_configure(struct dp_altmode *dp, u8 con)
 	return 0;
 }
 
+/*
+ * The connector may read DPCD and EDID over AUX in its hotplug handler.
+ * Report HPD from a work item so that this does not hold up the port
+ * driver, which calls us from its PD message handling.
+ */
+static void dp_altmode_hpd_work(struct work_struct *work)
+{
+	struct dp_altmode *dp = container_of(work, struct dp_altmode, hpd_work);
+	enum drm_connector_status status;
+
+	mutex_lock(&dp->lock);
+	status = dp->hpd ? connector_status_connected :
+			   connector_status_disconnected;
+	mutex_unlock(&dp->lock);
+
+	drm_connector_oob_hotplug_event(dp->connector_fwnode, status);
+}
+
 static int dp_altmode_status_update(struct dp_altmode *dp)
 {
 	bool configured = !!DP_CONF_GET_PIN_ASSIGN(dp->data.conf);
@@ -231,11 +250,21 @@ static int dp_altmode_status_update(struct dp_altmode *dp)
 			if (dp->hpd && dp->pending_hpd && irq_hpd)
 				dp->pending_irq_hpd = true;
 		}
+	} else if (dp->data.conf != dp->applied_conf) {
+		/*
+		 * The pins are not switched to DisplayPort until the partner
+		 * acknowledges our Configure. Report HPD after that.
+		 */
+		if (dp->hpd != hpd) {
+			dp->hpd = hpd;
+			dp->pending_hpd = true;
+		}
+		if (dp->hpd && dp->pending_hpd && irq_hpd)
+			dp->pending_irq_hpd = true;
 	} else {
-		drm_connector_oob_hotplug_event(dp->connector_fwnode,
-						hpd ? connector_status_connected :
-						      connector_status_disconnected);
 		dp->hpd = hpd;
+		dp->pending_hpd = false;
+		schedule_work(&dp->hpd_work);
 		sysfs_notify(&dp->alt->dev.kobj, "displayport", "hpd");
 		if (hpd && irq_hpd) {
 			dp->irq_hpd_count++;
@@ -248,16 +277,21 @@ static int dp_altmode_status_update(struct dp_altmode *dp)
 
 static int dp_altmode_configured(struct dp_altmode *dp)
 {
+	int ret;
+
 	sysfs_notify(&dp->alt->dev.kobj, "displayport", "configuration");
 	sysfs_notify(&dp->alt->dev.kobj, "displayport", "pin_assignment");
+
+	/* Switch the pins before the connector looks at the sink. */
+	ret = dp_altmode_notify(dp);
+
 	/*
 	 * If the DFP_D/UFP_D sends a change in HPD when first notifying the
 	 * DisplayPort driver that it is connected, then we wait until
 	 * configuration is complete to signal HPD.
 	 */
 	if (dp->pending_hpd) {
-		drm_connector_oob_hotplug_event(dp->connector_fwnode,
-						connector_status_connected);
+		schedule_work(&dp->hpd_work);
 		sysfs_notify(&dp->alt->dev.kobj, "displayport", "hpd");
 		dp->pending_hpd = false;
 		if (dp->pending_irq_hpd) {
@@ -267,7 +301,7 @@ static int dp_altmode_configured(struct dp_altmode *dp)
 		}
 	}
 
-	return dp_altmode_notify(dp);
+	return ret;
 }
 
 static int dp_altmode_configure_vdm(struct dp_altmode *dp, u32 conf)
@@ -462,9 +496,8 @@ static int dp_altmode_vdm(struct typec_altmode *alt,
 			dp->data.conf = 0;
 			dp->applied_conf = 0;
 			if (dp->hpd) {
-				drm_connector_oob_hotplug_event(dp->connector_fwnode,
-								connector_status_disconnected);
 				dp->hpd = false;
+				schedule_work(&dp->hpd_work);
 				sysfs_notify(&dp->alt->dev.kobj, "displayport", "hpd");
 			}
 			if (dp->plug_prime)
@@ -868,6 +901,7 @@ int dp_altmode_probe(struct typec_altmode *alt)
 	}
 
 	INIT_WORK(&dp->work, dp_altmode_work);
+	INIT_WORK(&dp->hpd_work, dp_altmode_hpd_work);
 	mutex_init(&dp->lock);
 	dp->port = port;
 	dp->alt = alt;
@@ -911,6 +945,7 @@ void dp_altmode_remove(struct typec_altmode *alt)
 	struct dp_altmode *dp = typec_altmode_get_drvdata(alt);
 
 	cancel_work_sync(&dp->work);
+	cancel_work_sync(&dp->hpd_work);
 	typec_altmode_put_plug(dp->plug_prime);
 
 	if (dp->connector_fwnode) {
