@@ -540,6 +540,8 @@ struct tcpm_port {
 	struct hrtimer vdm_discovery_timer;
 	struct kthread_work vdm_discovery_work;
 	struct kthread_work source_caps_work;
+	/* Alt mode VDMs waiting for the one in flight, oldest first */
+	struct list_head vdm_pending;
 	bool vdm_discovery_armed;
 	bool state_machine_running;
 	/* Set to true when VDM State Machine has following actions. */
@@ -732,6 +734,7 @@ struct pd_rx_event {
 
 struct altmode_vdm_event {
 	struct kthread_work work;
+	struct list_head node;
 	struct tcpm_port *port;
 	u32 header;
 	int cnt;
@@ -2021,6 +2024,55 @@ static void tcpm_queue_vdm(struct tcpm_port *port, const u32 header,
 	mod_vdm_delayed_work(port, 0);
 }
 
+/*
+ * tcpm_queue_vdm() holds one VDM. An alt mode driver can queue its next
+ * VDM while the previous one still waits for tSinkTx or a response,
+ * e.g. DisplayPort's Status Update and the Configure that follows an
+ * Attention. Keep the newer one back instead of overwriting the older.
+ * A pending Discover Identity is left to tcpm_queue_vdm(), which
+ * reschedules it.
+ */
+static bool tcpm_vdm_in_flight(struct tcpm_port *port)
+{
+	u32 vdo_hdr = port->vdo_data[0];
+
+	if (!port->vdm_sm_running || port->vdm_state <= VDM_STATE_DONE)
+		return false;
+
+	return !(PD_VDO_SVDM(vdo_hdr) && PD_VDO_CMD(vdo_hdr) == CMD_DISCOVER_IDENT);
+}
+
+static void tcpm_send_pending_vdm(struct tcpm_port *port)
+{
+	struct altmode_vdm_event *event;
+
+	if (tcpm_vdm_in_flight(port))
+		return;
+
+	event = list_first_entry_or_null(&port->vdm_pending,
+					 struct altmode_vdm_event, node);
+	if (!event)
+		return;
+
+	list_del(&event->node);
+	if (tcpm_can_send_vdm(port->state))
+		tcpm_queue_vdm(port, event->header, event->data, event->cnt,
+			       event->tx_sop_type);
+	else
+		tcpm_log_force(port, "dropping altmode_vdm_event");
+	kfree(event);
+}
+
+static void tcpm_flush_pending_vdms(struct tcpm_port *port)
+{
+	struct altmode_vdm_event *event, *tmp;
+
+	list_for_each_entry_safe(event, tmp, &port->vdm_pending, node) {
+		list_del(&event->node);
+		kfree(event);
+	}
+}
+
 static void tcpm_queue_vdm_work(struct kthread_work *work)
 {
 	struct altmode_vdm_event *event = container_of(work,
@@ -2031,13 +2083,17 @@ static void tcpm_queue_vdm_work(struct kthread_work *work)
 	mutex_lock(&port->lock);
 	if (!tcpm_can_send_vdm(port->state)) {
 		tcpm_log_force(port, "dropping altmode_vdm_event");
+		kfree(event);
 		goto port_unlock;
 	}
 
-	tcpm_queue_vdm(port, event->header, event->data, event->cnt, event->tx_sop_type);
+	if (tcpm_vdm_in_flight(port))
+		tcpm_log(port, "VDM %#010x waits for %#010x", event->header,
+			 port->vdo_data[0]);
+	list_add_tail(&event->node, &port->vdm_pending);
+	tcpm_send_pending_vdm(port);
 
 port_unlock:
-	kfree(event);
 	mutex_unlock(&port->lock);
 }
 
@@ -2814,6 +2870,7 @@ static void tcpm_handle_vdm_request(struct tcpm_port *port,
 	u32 response[8] = { };
 	int i, rlen = 0;
 	enum tcpm_transmit_type response_tx_sop_type = TCPC_TX_SOP;
+	bool was_running = port->vdm_sm_running;
 
 	for (i = 0; i < cnt; i++)
 		p[i] = le32_to_cpu(payload[i]);
@@ -2938,10 +2995,17 @@ static void tcpm_handle_vdm_request(struct tcpm_port *port,
 	 */
 	mutex_lock(&port->lock);
 
-	if (rlen > 0)
+	if (rlen > 0) {
 		tcpm_queue_vdm(port, response[0], &response[1], rlen - 1, response_tx_sop_type);
-	else
-		port->vdm_sm_running = false;
+	} else {
+		/*
+		 * A request from the partner, e.g. an Attention, can arrive
+		 * while our own VDM still waits for tSinkTx. It stays pending.
+		 */
+		port->vdm_sm_running = was_running &&
+				       port->vdm_state > VDM_STATE_DONE;
+		tcpm_send_pending_vdm(port);
+	}
 }
 
 static unsigned int vdm_ready_timeout(u32 vdm_hdr)
@@ -3168,8 +3232,10 @@ static void vdm_state_machine_work(struct kthread_work *work)
 		 port->vdm_state != VDM_STATE_BUSY &&
 		 port->vdm_state != VDM_STATE_SEND_MESSAGE);
 
-	if (port->vdm_state < VDM_STATE_READY)
+	if (port->vdm_state < VDM_STATE_READY) {
 		port->vdm_sm_running = false;
+		tcpm_send_pending_vdm(port);
+	}
 
 	mutex_unlock(&port->lock);
 }
@@ -5151,6 +5217,8 @@ static void tcpm_unregister_altmodes(struct tcpm_port *port)
 	struct pd_mode_data *modep = &port->mode_data;
 	struct pd_mode_data *modep_prime = &port->mode_data_prime;
 	int i;
+
+	tcpm_flush_pending_vdms(port);
 
 	for (i = 0; i < modep->altmodes && i < ALTMODE_DISCOVERY_MAX; i++) {
 		typec_unregister_altmode(port->partner_altmode[i]);
@@ -8950,6 +9018,7 @@ struct tcpm_port *tcpm_register_port(struct device *dev, struct tcpc_dev *tcpc)
 	kthread_init_work(&port->enable_frs, tcpm_enable_frs_work);
 	kthread_init_work(&port->vdm_discovery_work, tcpm_vdm_discovery_work);
 	kthread_init_work(&port->source_caps_work, tcpm_source_caps_work);
+	INIT_LIST_HEAD(&port->vdm_pending);
 	hrtimer_setup(&port->state_machine_timer, state_machine_timer_handler, CLOCK_MONOTONIC,
 		      HRTIMER_MODE_REL);
 	hrtimer_setup(&port->vdm_state_machine_timer, vdm_state_machine_timer_handler,
