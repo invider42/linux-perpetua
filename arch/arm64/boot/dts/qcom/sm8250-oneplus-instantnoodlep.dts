@@ -941,7 +941,7 @@
 };
 
 &adsp {
-	firmware-name = "postmarketos/adsp.mbn";
+	firmware-name = "qcom/sm8250/oneplus/instantnoodlep/dsp/adsp.mdt";
 	status = "okay";
 };
 
@@ -1111,7 +1111,7 @@
 };
 
 &cdsp {
-	firmware-name = "postmarketos/cdsp.mbn";
+	firmware-name = "qcom/sm8250/oneplus/instantnoodlep/dsp/cdsp.mdt";
 	status = "okay";
 };
 
@@ -1140,7 +1140,7 @@
 };
 
 &gpu_zap_shader {
-	firmware-name = "qcom/sm8250/OnePlus/instantnoodlep/a650_zap.mbn";
+	firmware-name = "qcom/sm8250/oneplus/instantnoodlep/a650_zap.mbn";
 };
 
 &i2c1 {
@@ -1241,7 +1241,7 @@
 };
 
 &slpi {
-	firmware-name = "postmarketos/slpi.mbn";
+	firmware-name = "qcom/sm8250/oneplus/instantnoodlep/dsp/slpi.mdt";
 	status = "okay";
 };
 
@@ -1802,7 +1802,7 @@
 };
 
 &venus {
-	firmware-name = "postmarketos/venus.mbn";
+	firmware-name = "qcom/sm8250/oneplus/instantnoodlep/dsp/venus.mdt";
 	status = "okay";
 };
 
