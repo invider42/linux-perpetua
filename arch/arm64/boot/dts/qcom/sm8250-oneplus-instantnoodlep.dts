@@ -82,6 +82,7 @@
 			stock-model = "Qualcomm Technologies, Inc. kona MTP 19811";
 			stock-bootargs = "androidboot.prjname=19811";
 			keep-initrd;
+			keep-bootargs = "androidboot.slot_suffix=";
 		};
 	};
 
