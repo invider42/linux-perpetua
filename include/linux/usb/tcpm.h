@@ -78,6 +78,10 @@ enum tcpm_transmit_type {
  *		with partner.
  * @set_pd_rx:	Called to enable or disable reception of PD messages
  * @set_roles:	Called to set power and data roles
+ * @set_power_role_swap:
+ *		Optional; prepare or finish a PD power-role swap. The polarity
+ *		identifies the active PD channel. A false argument also releases
+ *		any temporary state on reset or an aborted swap.
  * @start_toggling:
  *		Optional; if supported by hardware, called to start dual-role
  *		toggling or single-role connection detection. Toggling stops
@@ -152,6 +156,8 @@ struct tcpc_dev {
 	int (*set_pd_rx)(struct tcpc_dev *dev, bool on);
 	int (*set_roles)(struct tcpc_dev *dev, bool attached,
 			 enum typec_role role, enum typec_data_role data);
+	int (*set_power_role_swap)(struct tcpc_dev *dev, bool active,
+				   enum typec_cc_polarity polarity);
 	int (*start_toggling)(struct tcpc_dev *dev,
 			      enum typec_port_type port_type,
 			      enum typec_cc_status cc);

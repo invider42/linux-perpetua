@@ -539,6 +539,7 @@ struct tcpm_port {
 	struct kthread_work enable_frs;
 	struct hrtimer vdm_discovery_timer;
 	struct kthread_work vdm_discovery_work;
+	struct kthread_work source_caps_work;
 	bool vdm_discovery_armed;
 	bool state_machine_running;
 	/* Set to true when VDM State Machine has following actions. */
@@ -569,6 +570,7 @@ struct tcpm_port {
 	struct usb_power_delivery *partner_pd;
 	struct usb_power_delivery_capabilities *partner_source_caps;
 	struct usb_power_delivery_capabilities *partner_sink_caps;
+	bool source_caps_pending;
 	struct usb_power_delivery *selected_pd;
 
 	/* Partner capabilities/requests */
@@ -653,6 +655,7 @@ struct tcpm_port {
 	enum tcpm_ams ams;
 	enum tcpm_ams next_ams;
 	bool in_ams;
+	bool power_role_swap_active;
 
 	/* Auto vbus discharge status */
 	bool auto_vbus_discharge_enabled;
@@ -1113,9 +1116,28 @@ static enum typec_cc_status tcpm_rp_cc(struct tcpm_port *port)
 	return TYPEC_CC_RP_DEF;
 }
 
+static int tcpm_set_power_role_swap(struct tcpm_port *port, bool active)
+{
+	int ret;
+
+	if (!port->tcpc->set_power_role_swap || port->power_role_swap_active == active)
+		return 0;
+
+	ret = port->tcpc->set_power_role_swap(port->tcpc, active, port->polarity);
+	if (ret) {
+		tcpm_log_force(port, "Power-role swap control %d failed: %d", active, ret);
+		return ret;
+	}
+	port->power_role_swap_active = active;
+	return 0;
+}
+
 static void tcpm_ams_finish(struct tcpm_port *port)
 {
 	tcpm_log(port, "AMS %s finished", tcpm_ams_str[port->ams]);
+
+	/* A soft reset can replace the swap AMS; never leave the swap state held. */
+	tcpm_set_power_role_swap(port, false);
 
 	if (port->pd_capable && port->pwr_role == TYPEC_SOURCE) {
 		if (port->negotiated_rev >= PD_REV30)
@@ -3578,7 +3600,13 @@ static void tcpm_pd_data_request(struct tcpm_port *port,
 		tcpm_validate_caps(port, port->source_caps,
 				   port->nr_source_caps);
 
-		tcpm_register_source_caps(port);
+		/*
+		 * Registering the capabilities adds several devices. Under
+		 * load that can take longer than the source waits for a
+		 * Request (tSenderResponse), and the source then sends a
+		 * hard reset. Register them after the reply instead.
+		 */
+		port->source_caps_pending = true;
 
 		/*
 		 * Adjust revision in subsequent message headers, as required,
@@ -3588,6 +3616,7 @@ static void tcpm_pd_data_request(struct tcpm_port *port,
 		if (rev == PD_REV10) {
 			if (port->ams == GET_SOURCE_CAPABILITIES)
 				tcpm_ams_finish(port);
+			kthread_queue_work(port->wq, &port->source_caps_work);
 			break;
 		}
 
@@ -3631,6 +3660,9 @@ static void tcpm_pd_data_request(struct tcpm_port *port,
 			tcpm_pd_handle_state(port, SNK_NEGOTIATE_CAPABILITIES,
 					     POWER_NEGOTIATION, 0);
 		}
+		/* Queued after the state machine, so the Request goes first. */
+		if (port->source_caps_pending)
+			kthread_queue_work(port->wq, &port->source_caps_work);
 		break;
 	case PD_DATA_REQUEST:
 		/*
@@ -5143,6 +5175,7 @@ static void tcpm_set_partner_usb_comm_capable(struct tcpm_port *port, bool capab
 
 static void tcpm_partner_source_caps_reset(struct tcpm_port *port)
 {
+	port->source_caps_pending = false;
 	usb_power_delivery_unregister_capabilities(port->partner_source_caps);
 	port->partner_source_caps = NULL;
 	port->spr_avs_data.port_partner_src_status = SPR_AVS_UNKNOWN;
@@ -5151,6 +5184,7 @@ static void tcpm_partner_source_caps_reset(struct tcpm_port *port)
 
 static void tcpm_reset_port(struct tcpm_port *port)
 {
+	tcpm_set_power_role_swap(port, false);
 	tcpm_enable_auto_vbus_discharge(port, false);
 	port->in_ams = false;
 	port->ams = NONE_AMS;
@@ -5999,6 +6033,14 @@ static void run_state_machine(struct tcpm_port *port)
 
 		if (!port->pd_capable && port->slow_charger_loop)
 			tcpm_set_current_limit(port, tcpm_get_current_limit(port), 5000);
+		/*
+		 * After a power-role swap, the new source's capabilities can
+		 * arrive before VBUS is seen (USB PD 6.5.9.2). SNK_DISCOVERY
+		 * then never sinks VBUS, and the charger stays at pSnkStdby.
+		 */
+		if (port->vbus_present && !port->vbus_charge && !port->vbus_source)
+			tcpm_set_charge(port, !port->pd_supported ||
+					pdo_max_current(port->snk_pdo[0]));
 		tcpm_swap_complete(port, 0);
 		tcpm_typec_connect(port);
 		if (port->pd_capable && port->source_caps[0] & PDO_FIXED_DUAL_ROLE)
@@ -6077,6 +6119,7 @@ static void run_state_machine(struct tcpm_port *port)
 		tcpm_ams_start(port, HARD_RESET);
 		break;
 	case HARD_RESET_START:
+		tcpm_set_power_role_swap(port, false);
 		port->sink_cap_done = false;
 		if (port->tcpc->enable_frs)
 			port->tcpc->enable_frs(port->tcpc, false);
@@ -6302,6 +6345,10 @@ static void run_state_machine(struct tcpm_port *port)
 		tcpm_set_state(port, ready_state(port), 0);
 		break;
 	case PR_SWAP_START:
+		if (tcpm_set_power_role_swap(port, true)) {
+			tcpm_set_state(port, ERROR_RECOVERY, 0);
+			break;
+		}
 		tcpm_apply_rc(port);
 		if (port->pwr_role == TYPEC_SOURCE)
 			tcpm_set_state(port, PR_SWAP_SRC_SNK_TRANSITION_OFF,
@@ -7047,6 +7094,7 @@ static void _tcpm_pd_vbus_vsafe0v(struct tcpm_port *port)
 static void _tcpm_pd_hard_reset(struct tcpm_port *port)
 {
 	tcpm_log_force(port, "Received hard reset");
+	tcpm_set_power_role_swap(port, false);
 	if (port->bist_request == BDO_MODE_TESTDATA && port->tcpc->set_bist_data)
 		port->tcpc->set_bist_data(port->tcpc, false);
 
@@ -7272,6 +7320,19 @@ static void tcpm_enable_frs_work(struct kthread_work *work)
 resched:
 	mod_enable_frs_delayed_work(port, GET_SINK_CAP_RETRY_MS);
 unlock:
+	mutex_unlock(&port->lock);
+}
+
+static void tcpm_source_caps_work(struct kthread_work *work)
+{
+	struct tcpm_port *port = container_of(work, struct tcpm_port,
+					      source_caps_work);
+
+	mutex_lock(&port->lock);
+	if (port->source_caps_pending) {
+		port->source_caps_pending = false;
+		tcpm_register_source_caps(port);
+	}
 	mutex_unlock(&port->lock);
 }
 
@@ -8888,6 +8949,7 @@ struct tcpm_port *tcpm_register_port(struct device *dev, struct tcpc_dev *tcpc)
 	kthread_init_work(&port->event_work, tcpm_pd_event_handler);
 	kthread_init_work(&port->enable_frs, tcpm_enable_frs_work);
 	kthread_init_work(&port->vdm_discovery_work, tcpm_vdm_discovery_work);
+	kthread_init_work(&port->source_caps_work, tcpm_source_caps_work);
 	hrtimer_setup(&port->state_machine_timer, state_machine_timer_handler, CLOCK_MONOTONIC,
 		      HRTIMER_MODE_REL);
 	hrtimer_setup(&port->vdm_state_machine_timer, vdm_state_machine_timer_handler,
