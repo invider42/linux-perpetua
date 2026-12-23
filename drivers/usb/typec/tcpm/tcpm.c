@@ -6020,6 +6020,14 @@ static void run_state_machine(struct tcpm_port *port)
 
 		if (!port->pd_capable && port->slow_charger_loop)
 			tcpm_set_current_limit(port, tcpm_get_current_limit(port), 5000);
+		/*
+		 * After a power-role swap, the new source's capabilities can
+		 * arrive before VBUS is seen (USB PD 6.5.9.2). SNK_DISCOVERY
+		 * then never sinks VBUS, and the charger stays at pSnkStdby.
+		 */
+		if (port->vbus_present && !port->vbus_charge && !port->vbus_source)
+			tcpm_set_charge(port, !port->pd_supported ||
+					pdo_max_current(port->snk_pdo[0]));
 		tcpm_swap_complete(port, 0);
 		tcpm_typec_connect(port);
 		if (port->pd_capable && port->source_caps[0] & PDO_FIXED_DUAL_ROLE)
